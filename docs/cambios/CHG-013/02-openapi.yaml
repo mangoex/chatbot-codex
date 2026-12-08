@@ -1,0 +1,41 @@
+openapi: 3.1.0
+info:
+  title: Fragmento CHG-013 proxy de medios y autenticación unificada
+  version: 0.1.0
+paths:
+  /api/v1/bots/{bot_id}/media/{media_id}:
+    get:
+      summary: Descarga un archivo entrante (audio/media) de WhatsApp usando las credenciales del bot
+      description: >
+        Requiere ROUTING_V2 encendido en el bot y la llave reply_api_key en
+        Authorization Bearer o X-API-Key. Rechaza secretos en la query con 400.
+      parameters:
+        - name: bot_id
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: media_id
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^[A-Za-z0-9_-]{3,128}$"
+      responses:
+        "200":
+          description: Bytes del archivo multimedia con su Content-Type original de Meta
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "400":
+          description: Secreto en la URL o media_id inválido
+        "401":
+          description: Llave de conexión inválida
+        "409":
+          description: ROUTING_V2 está apagado en este bot
+        "413":
+          description: Archivo excede el límite permitido (16 MB)
+        "502":
+          description: Error al descargar el medio desde Meta o credenciales faltantes

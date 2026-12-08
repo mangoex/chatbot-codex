@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import secrets
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -56,6 +57,16 @@ async def dispatch_inbound(bot, msg: dict, payload: dict) -> bool:
 
     connection = connections.get(chosen.connection_id) if chosen.connection_id else None
     contact_name = msg.get("name") or ""
+    media_id = str(msg.get("media_id") or "").strip()
+    media_payload = (
+        {
+            "id": media_id,
+            "mime_type": str(msg.get("media_mime") or ""),
+            "download_path": f"/api/v1/bots/{bot.id}/media/{media_id}",
+        }
+        if media_id
+        else None
+    )
     body = decision.build_outbound(
         bot_id=bot.id,
         wa_id=msg["wa_id"],
@@ -66,6 +77,7 @@ async def dispatch_inbound(bot, msg: dict, payload: dict) -> bool:
         tags=sorted(tags),
         decision=chosen,
         connection=connection,
+        media=media_payload,
     )
     secret = await _secret(chosen.connection_id, "hmac_secret") if chosen.connection_id else ""
     if not await _post(chosen.webhook_url, body, secret):
@@ -151,6 +163,9 @@ async def delegate_legacy_reply(request: Request, bot_id: int, payload: dict, ra
 
 async def campaigns_allowed(bot_id: int, request: Request) -> bool:
     source = getattr(request.state, "auth_source", None)
+    if source == "routing_v2_connection":
+        conn_row = getattr(request.state, "routing_v2_connection", None) or {}
+        return bool(conn_row.get("allow_campaigns"))
     preset = {"grok_bot": "grok_bot", "external_agent": "kiwipos"}.get(source or "")
     if preset is None:
         return True
@@ -221,9 +236,9 @@ async def _human_allows_reply(bot_id: int, wa_id: str) -> bool:
         return False
 
 
-async def _connection_from_headers(bot_id: int, request: Request) -> dict | None:
-    provided = _header_key(request)
-    if not provided:
+async def authenticate_connection_key(bot_id: int, provided: str | None) -> dict | None:
+    token = str(provided or "").strip()
+    if not token:
         return None
     async with db.acquire() as conn:
         rows = await conn.fetch(
@@ -237,9 +252,13 @@ async def _connection_from_headers(bot_id: int, request: Request) -> dict | None
         )
     for row in rows:
         stored = secure_store.decrypt_secret(row["encrypted_value"]) or ""
-        if stored and grok_client.validate_grok_secret(provided, stored):
+        if stored and grok_client.validate_grok_secret(token, stored):
             return dict(row)
     return None
+
+
+async def _connection_from_headers(bot_id: int, request: Request) -> dict | None:
+    return await authenticate_connection_key(bot_id, _header_key(request))
 
 
 def _header_key(request: Request) -> str | None:
@@ -400,3 +419,241 @@ async def _post(url: str, payload: dict, secret: str) -> bool:
     except Exception:
         log.exception("routing_v2_webhook_error")
         return False
+
+
+GATEWAY_ORIGIN = "manual"
+GATEWAY_RULE_POSITION = 0
+
+
+def _validate_gateway_inputs(webhook_url: str, preset: str) -> tuple[str, str]:
+    clean_url = str(webhook_url or "").strip()
+    if not (clean_url.startswith("https://") or clean_url.startswith("http://")):
+        raise ValueError("La URL del webhook debe comenzar con https:// o http://")
+    clean_preset = str(preset or "grok_bot").strip()
+    if clean_preset not in decision.PRESETS:
+        raise ValueError(f"Preset inválido: {clean_preset}")
+    return clean_url, clean_preset
+
+
+async def _upsert_connection_secret(conn, connection_id: int, secret_name: str, plaintext: str) -> None:
+    encrypted = secure_store.encrypt_secret(plaintext)
+    await conn.execute(
+        """
+        INSERT INTO external_connection_secrets(connection_id, secret_name, encrypted_value)
+        VALUES($1,$2,$3)
+        ON CONFLICT (connection_id, secret_name) DO UPDATE SET
+            encrypted_value = EXCLUDED.encrypted_value,
+            updated_at = now()
+        """,
+        connection_id,
+        secret_name,
+        encrypted,
+    )
+
+
+async def get_gateway_config(bot_id: int) -> dict:
+    enabled = await is_enabled(bot_id)
+    async with db.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT id, preset, enabled, webhook_url, allow_campaigns
+            FROM external_connections
+            WHERE bot_id = $1 AND origin = $2
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            bot_id,
+            GATEWAY_ORIGIN,
+        )
+        if not row:
+            return {
+                "enabled": False,
+                "webhook_url": "",
+                "preset": "grok_bot",
+                "allow_campaigns": True,
+                "has_reply_api_key": False,
+                "has_hmac_secret": False,
+                "connection_id": None,
+            }
+        conn_id = int(row["id"])
+        secret_rows = await conn.fetch(
+            "SELECT secret_name FROM external_connection_secrets WHERE connection_id = $1",
+            conn_id,
+        )
+        secret_names = {r["secret_name"] for r in secret_rows}
+    return {
+        "enabled": bool(enabled and row["enabled"]),
+        "webhook_url": row["webhook_url"] or "",
+        "preset": row["preset"] or "grok_bot",
+        "allow_campaigns": bool(row["allow_campaigns"]),
+        "has_reply_api_key": "reply_api_key" in secret_names,
+        "has_hmac_secret": "hmac_secret" in secret_names,
+        "connection_id": conn_id,
+    }
+
+
+async def save_gateway_config(
+    bot_id: int,
+    *,
+    webhook_url: str,
+    preset: str = "grok_bot",
+    allow_campaigns: bool = True,
+) -> dict:
+    clean_url, clean_preset = _validate_gateway_inputs(webhook_url, preset)
+    handler = decision.HANDLER_BY_PRESET[clean_preset]
+    generated_reply_key: str | None = None
+    generated_hmac_secret: str | None = None
+
+    async with db.acquire() as conn:
+        await conn.execute(routing_migrate.SCHEMA_SQL)
+        existing = await conn.fetchrow(
+            """
+            SELECT id FROM external_connections
+            WHERE bot_id = $1 AND origin = $2
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            bot_id,
+            GATEWAY_ORIGIN,
+        )
+        if existing:
+            conn_id = int(existing["id"])
+            await conn.execute(
+                """
+                UPDATE external_connections
+                SET preset = $2,
+                    name = $3,
+                    enabled = TRUE,
+                    webhook_url = $4,
+                    allow_campaigns = $5,
+                    updated_at = now()
+                WHERE id = $1
+                """,
+                conn_id,
+                clean_preset,
+                f"Gateway ({clean_preset})",
+                clean_url,
+                bool(allow_campaigns),
+            )
+        else:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO external_connections(
+                    bot_id, preset, name, enabled, webhook_url, allow_campaigns,
+                    handoff_timeout_minutes, origin
+                )
+                VALUES($1,$2,$3,TRUE,$4,$5,1440,$6)
+                RETURNING id
+                """,
+                bot_id,
+                clean_preset,
+                f"Gateway ({clean_preset})",
+                clean_url,
+                bool(allow_campaigns),
+                GATEWAY_ORIGIN,
+            )
+            conn_id = int(row["id"])
+
+        secret_rows = await conn.fetch(
+            "SELECT secret_name FROM external_connection_secrets WHERE connection_id = $1",
+            conn_id,
+        )
+        existing_secrets = {r["secret_name"] for r in secret_rows}
+        if "reply_api_key" not in existing_secrets:
+            generated_reply_key = "rk_" + secrets.token_urlsafe(32)
+            await _upsert_connection_secret(conn, conn_id, "reply_api_key", generated_reply_key)
+        if "hmac_secret" not in existing_secrets:
+            generated_hmac_secret = "hs_" + secrets.token_urlsafe(32)
+            await _upsert_connection_secret(conn, conn_id, "hmac_secret", generated_hmac_secret)
+
+        await conn.execute(
+            """
+            INSERT INTO routing_rules_v2(
+                bot_id, position, match_kind, match_value, handler, connection_id,
+                applies_to, record_history, webhook_url, enabled, origin
+            )
+            VALUES($1,$2,'default','',$3,$4,'all',TRUE,$5,TRUE,$6)
+            ON CONFLICT (bot_id, position) DO UPDATE SET
+                match_kind = 'default',
+                match_value = '',
+                handler = EXCLUDED.handler,
+                connection_id = EXCLUDED.connection_id,
+                applies_to = 'all',
+                record_history = TRUE,
+                webhook_url = EXCLUDED.webhook_url,
+                enabled = TRUE,
+                origin = EXCLUDED.origin,
+                updated_at = now()
+            """,
+            bot_id,
+            GATEWAY_RULE_POSITION,
+            handler,
+            conn_id,
+            clean_url,
+            GATEWAY_ORIGIN,
+        )
+        await conn.execute("UPDATE bots SET routing_v2_enabled = TRUE WHERE id = $1", bot_id)
+
+    return {
+        "enabled": True,
+        "webhook_url": clean_url,
+        "preset": clean_preset,
+        "allow_campaigns": bool(allow_campaigns),
+        "connection_id": conn_id,
+        "has_reply_api_key": True,
+        "has_hmac_secret": True,
+        "reply_api_key": generated_reply_key,
+        "hmac_secret": generated_hmac_secret,
+        "keys_generated": bool(generated_reply_key or generated_hmac_secret),
+    }
+
+
+async def rotate_gateway_keys(bot_id: int) -> dict:
+    async with db.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT id, preset, webhook_url, allow_campaigns, enabled
+            FROM external_connections
+            WHERE bot_id = $1 AND origin = $2
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            bot_id,
+            GATEWAY_ORIGIN,
+        )
+        if not row:
+            raise ValueError("Primero guarda y activa el Modo Gateway para este bot.")
+        conn_id = int(row["id"])
+        new_reply_key = "rk_" + secrets.token_urlsafe(32)
+        new_hmac_secret = "hs_" + secrets.token_urlsafe(32)
+        await _upsert_connection_secret(conn, conn_id, "reply_api_key", new_reply_key)
+        await _upsert_connection_secret(conn, conn_id, "hmac_secret", new_hmac_secret)
+
+    return {
+        "enabled": bool(await is_enabled(bot_id) and row["enabled"]),
+        "webhook_url": row["webhook_url"] or "",
+        "preset": row["preset"] or "grok_bot",
+        "allow_campaigns": bool(row["allow_campaigns"]),
+        "connection_id": conn_id,
+        "has_reply_api_key": True,
+        "has_hmac_secret": True,
+        "reply_api_key": new_reply_key,
+        "hmac_secret": new_hmac_secret,
+        "keys_generated": True,
+    }
+
+
+async def disable_gateway_mode(bot_id: int) -> None:
+    async with db.acquire() as conn:
+        await conn.execute(
+            "UPDATE external_connections SET enabled = FALSE, updated_at = now() WHERE bot_id = $1 AND origin = $2",
+            bot_id,
+            GATEWAY_ORIGIN,
+        )
+        await conn.execute(
+            "DELETE FROM routing_rules_v2 WHERE bot_id = $1 AND origin = $2 AND position = $3",
+            bot_id,
+            GATEWAY_ORIGIN,
+            GATEWAY_RULE_POSITION,
+        )
+        await conn.execute("UPDATE bots SET routing_v2_enabled = FALSE WHERE id = $1", bot_id)

@@ -12,7 +12,7 @@ from urllib.parse import quote_plus
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
-from app import auth, config, db, mailer, meta_provider, pbd_validation, secure_store
+from app import auth, config, db, mailer, meta_provider, pbd_validation, routing_v2, secure_store
 
 logger = logging.getLogger("asistto.admin")
 
@@ -2132,6 +2132,19 @@ async def bot_detail(request: Request, bot_id: int, ok: str = "", error: str = "
           <span class="btn secondary">Gestionar &rarr;</span>
         </div>
       </a>
+
+      <a href="/admin/bots/{bot_id}/gateway" class="builder-card">
+        <div class="builder-card-header">
+          <div class="builder-card-icon">{ICONS["integrations"]}</div>
+          Modo Gateway (Bot externo)
+        </div>
+        <div class="builder-card-body">
+          Rutea todo el WhatsApp (texto y audio) a Grokbot u otro bot externo sin usar el prompt de Asistto.
+        </div>
+        <div class="builder-card-footer">
+          <span class="btn secondary">Configurar &rarr;</span>
+        </div>
+      </a>
     </div>
 
     <section class="grid kpis" style="margin-top:24px">
@@ -2176,6 +2189,175 @@ async def update_bot_model_route(
         else "Modelo configurado para usar el default del entorno."
     )
     return RedirectResponse(f"/admin/bots/{bot_id}?ok=" + quote_plus(msg), status_code=302)
+
+
+def _render_gateway_page(
+    request: Request,
+    bot: dict,
+    gw: dict,
+    *,
+    can_edit: bool,
+    ok: str = "",
+    error: str = "",
+) -> HTMLResponse:
+    bot_id = int(bot["id"])
+    base_url = str(getattr(request, "base_url", "") or "").rstrip("/")
+    enabled = bool(gw.get("enabled"))
+    webhook_url = str(gw.get("webhook_url") or "")
+    preset = str(gw.get("preset") or "grok_bot")
+    allow_campaigns = bool(gw.get("allow_campaigns", True))
+    status_badge = "Modo Gateway ACTIVO (ROUTING_V2)" if enabled else "Inactivo (usa pipeline de Asistto)"
+    notice_html = (
+        (f'<div class="ok">{html.escape(ok)}</div>' if ok else "")
+        + (f'<div class="err">{html.escape(error)}</div>' if error else "")
+    )
+    generated_html = ""
+    if gw.get("keys_generated") and (gw.get("reply_api_key") or gw.get("hmac_secret")):
+        rk = html.escape(str(gw.get("reply_api_key") or ""))
+        hs = html.escape(str(gw.get("hmac_secret") or ""))
+        generated_html = f"""
+        <section class="panel" style="margin-top:14px;border:1px solid #f59e0b">
+          <div class="section-title"><span>Credenciales generadas (copia ahora, solo se muestran una vez)</span></div>
+          <div class="sub" style="margin-bottom:8px">Guárdalas en tu bot externo (Grokbot / plataforma destino):</div>
+          <div style="display:grid;gap:8px">
+            <div><strong>reply_api_key (Bearer / X-API-Key):</strong><br><code>{rk}</code></div>
+            <div><strong>hmac_secret (X-Asistto-Signature):</strong><br><code>{hs}</code></div>
+          </div>
+        </section>"""
+
+    endpoints_html = f"""
+    <section class="panel" style="margin-top:16px">
+      <div class="section-title"><span>Contrato para tu bot externo (una sola llave)</span></div>
+      <div class="sub" style="margin-bottom:10px">Usa <code>Authorization: Bearer &lt;reply_api_key&gt;</code> o <code>X-API-Key</code> en todos estos endpoints:</div>
+      <ul style="line-height:1.8;margin:0;padding-left:18px">
+        <li><strong>Bot ID:</strong> <code>{bot_id}</code></li>
+        <li><strong>Responder / tomar / devolver:</strong> <code>POST {html.escape(base_url)}/api/v1/bots/{bot_id}/reply</code></li>
+        <li><strong>Descargar audio entrante:</strong> <code>GET {html.escape(base_url)}/api/v1/bots/{bot_id}/media/{{media_id}}</code></li>
+        <li><strong>Listar plantillas de Meta:</strong> <code>GET {html.escape(base_url)}/api/v1/bots/{bot_id}/templates</code></li>
+        <li><strong>Lanzar campañas:</strong> <code>POST {html.escape(base_url)}/api/v1/bots/{bot_id}/campaigns</code></li>
+      </ul>
+      <div class="sub" style="margin-top:10px">
+        Estado de llaves:
+        <code>reply_api_key</code> = {"configurada" if gw.get("has_reply_api_key") else "pendiente"},
+        <code>hmac_secret</code> = {"configurada" if gw.get("has_hmac_secret") else "pendiente"}.
+      </div>
+      {(f'<form method="post" action="/admin/bots/{bot_id}/gateway/rotate-keys" style="margin-top:12px"><button class="btn secondary" type="submit">Rotar llaves (reply_api_key y hmac_secret)</button></form>' if (can_edit and gw.get("connection_id")) else "")}
+    </section>"""
+
+    preset_options = "".join(
+        f'<option value="{p}" {"selected" if preset == p else ""}>{label}</option>'
+        for p, label in (
+            ("grok_bot", "Grokbot (grok_bot)"),
+            ("webhook_custom", "Webhook genérico (webhook_custom)"),
+            ("kiwipos", "KiwiPOS (kiwipos)"),
+        )
+    )
+    disabled_attr = "" if can_edit else "disabled"
+    body = f"""
+    <div class="topbar">
+      <div><a class="sub" href="/admin/bots/{bot_id}">Volver a {html.escape(bot["name"])}</a><h1>Modo Gateway (Solo Ruteo Externo)</h1><div class="sub">Asistto administra WhatsApp/Meta, plantillas y campañas; el bot externo atiende texto y audio.</div></div>
+      <span class="badge">{html.escape(status_badge)}</span>
+    </div>
+    {notice_html}
+    {generated_html}
+    <section class="panel" style="margin-top:16px">
+      <div class="section-title"><span>Configuración en 3 pasos</span></div>
+      <form method="post" action="/admin/bots/{bot_id}/gateway" style="display:grid;gap:12px;max-width:660px">
+        <label style="display:flex;align-items:center;gap:8px;margin-top:0">
+          <input type="checkbox" name="gateway_enabled" value="on" {"checked" if enabled else ""} {disabled_attr} style="width:auto">
+          <strong>Activar Modo Gateway (enciende ROUTING_V2 y silencia el prompt de Asistto)</strong>
+        </label>
+        <div>
+          <label style="margin-top:0">1. Webhook URL destino (donde recibe mensajes y audios tu bot externo)</label>
+          <input name="webhook_url" value="{html.escape(webhook_url)}" placeholder="https://grokbot.tudominio.com/webhooks/asistto" {disabled_attr}>
+        </div>
+        <div>
+          <label style="margin-top:0">2. Plataforma / Preset</label>
+          <select name="preset" {disabled_attr}>{preset_options}</select>
+        </div>
+        <label style="display:flex;align-items:center;gap:8px;margin-top:0">
+          <input type="checkbox" name="allow_campaigns" value="on" {"checked" if allow_campaigns else ""} {disabled_attr} style="width:auto">
+          <span>3. Permitir lanzar campañas y consultar plantillas de Meta con la misma llave</span>
+        </label>
+        {('<div><button class="btn" type="submit">Guardar configuración de Gateway</button></div>' if can_edit else '')}
+      </form>
+    </section>
+    {endpoints_html}
+    """
+    return HTMLResponse(_layout("Modo Gateway", "bots", body))
+
+
+@router.get("/bots/{bot_id}/gateway", response_class=HTMLResponse)
+async def bot_gateway_page(request: Request, bot_id: int, ok: str = "", error: str = ""):
+    session = _require_login(request)
+    bot = await _require_bot_access(session, bot_id)
+    can_edit = _is_agency(session) or session.get("role") == "client_admin"
+    gw = await routing_v2.get_gateway_config(bot_id)
+    return _render_gateway_page(request, bot, gw, can_edit=can_edit, ok=ok, error=error)
+
+
+@router.post("/bots/{bot_id}/gateway")
+async def save_bot_gateway_route(
+    request: Request,
+    bot_id: int,
+    gateway_enabled: str = Form(""),
+    webhook_url: str = Form(""),
+    preset: str = Form("grok_bot"),
+    allow_campaigns: str = Form(""),
+):
+    session = _require_login(request)
+    bot = await _require_bot_editor(session, bot_id)
+    is_on = str(gateway_enabled or "").strip().lower() in {"on", "true", "1", "yes"}
+    if not is_on:
+        await routing_v2.disable_gateway_mode(bot_id)
+        return RedirectResponse(
+            f"/admin/bots/{bot_id}/gateway?ok=" + quote_plus("Modo Gateway desactivado. El bot volvió a su pipeline anterior."),
+            status_code=302,
+        )
+    try:
+        result = await routing_v2.save_gateway_config(
+            bot_id,
+            webhook_url=webhook_url,
+            preset=preset,
+            allow_campaigns=str(allow_campaigns or "").strip().lower() in {"on", "true", "1", "yes"},
+        )
+    except ValueError as exc:
+        return RedirectResponse(
+            f"/admin/bots/{bot_id}/gateway?error=" + quote_plus(str(exc)),
+            status_code=302,
+        )
+    if result.get("keys_generated"):
+        return _render_gateway_page(
+            request,
+            bot,
+            result,
+            can_edit=True,
+            ok="Modo Gateway activado y llaves generadas.",
+        )
+    return RedirectResponse(
+        f"/admin/bots/{bot_id}/gateway?ok=" + quote_plus("Configuración de Modo Gateway actualizada."),
+        status_code=302,
+    )
+
+
+@router.post("/bots/{bot_id}/gateway/rotate-keys")
+async def rotate_bot_gateway_keys_route(request: Request, bot_id: int):
+    session = _require_login(request)
+    bot = await _require_bot_editor(session, bot_id)
+    try:
+        result = await routing_v2.rotate_gateway_keys(bot_id)
+    except ValueError as exc:
+        return RedirectResponse(
+            f"/admin/bots/{bot_id}/gateway?error=" + quote_plus(str(exc)),
+            status_code=302,
+        )
+    return _render_gateway_page(
+        request,
+        bot,
+        result,
+        can_edit=True,
+        ok="Llaves rotadas. Actualiza tu bot externo con los nuevos valores.",
+    )
 
 
 @router.get("/meta/oauth/callback", response_class=HTMLResponse)
