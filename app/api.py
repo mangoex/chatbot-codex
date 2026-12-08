@@ -6,12 +6,15 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request, status
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
-from app import bots, client, config, db, external_agent_client, grok_client, meta_provider, routing_v2, secure_store
+from app import bots, client, config, db, external_agent_client, grok_client, meta_provider, routing_v2, secure_store, whatsapp_client
 
 log = logging.getLogger("api-v1")
 router = APIRouter(prefix="/api/v1", tags=["External Integration API"])
+_MEDIA_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,128}$")
+_MEDIA_PROXY_MAX_BYTES = 16 * 1024 * 1024
 
 
 # --- PYDANTIC SCHEMAS ---
@@ -232,7 +235,15 @@ async def verify_bot_auth(
         if stored_api_key and grok_client.validate_grok_secret(received_secret, stored_api_key):
             return bot
 
-    # 4. Si ninguna credencial coincide
+    # 5. Validar contra conexiones ROUTING_V2 (reply_api_key) cuando el flag está encendido
+    if await routing_v2.is_enabled(bot_id):
+        v2_conn = await routing_v2.authenticate_connection_key(bot_id, received_secret)
+        if v2_conn:
+            request.state.auth_source = "routing_v2_connection"
+            request.state.routing_v2_connection = v2_conn
+            return bot
+
+    # 6. Si ninguna credencial coincide
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Invalid API Key or Secret for this bot",
@@ -252,6 +263,75 @@ async def api_connection_reply(
 ):
     """Retorno único. La llave va en Bearer o X-API-Key, nunca en la query."""
     return await routing_v2.handle_public_reply(bot_id, payload, request)
+
+
+@router.get(
+    "/bots/{bot_id}/media/{media_id}",
+    status_code=status.HTTP_200_OK,
+    summary="Descargar audio o archivo multimedia entrante de WhatsApp (ROUTING_V2)",
+)
+async def api_routing_v2_download_media(
+    bot_id: int,
+    media_id: str,
+    request: Request,
+):
+    """Proxy autenticado para que bots externos descarguen audios/medios sin token de Meta."""
+    if any(name in request.query_params for name in routing_v2._QUERY_SECRET_NAMES):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="El secreto no se acepta en la URL",
+        )
+    if not await routing_v2.is_enabled(bot_id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="ROUTING_V2 está apagado en este bot",
+        )
+    bot = await bots.resolve_by_bot_id(bot_id)
+    if not bot:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Bot con id {bot_id} no encontrado",
+        )
+    connection = await routing_v2._connection_from_headers(bot_id, request)
+    if connection is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Llave de conexión inválida",
+        )
+    if not _MEDIA_ID_RE.match(media_id or ""):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="media_id inválido",
+        )
+    if not bot.whatsapp_access_token:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Bot sin token de WhatsApp Cloud API",
+        )
+    try:
+        raw_bytes, mime_type = await whatsapp_client.download_media(
+            media_id,
+            access_token=bot.whatsapp_access_token,
+            max_bytes=_MEDIA_PROXY_MAX_BYTES,
+        )
+    except ValueError as exc:
+        code = str(exc)
+        if code == "media_too_large":
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail="El archivo excede el límite permitido (16 MB)",
+            )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"No se pudo descargar el archivo desde Meta ({code})",
+        )
+    except Exception as exc:
+        log.error("Error descargando media %s para bot %s: %s", media_id, bot_id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="No se pudo descargar el archivo desde Meta",
+        )
+    return Response(content=raw_bytes, media_type=mime_type or "application/octet-stream")
 
 
 @router.get(

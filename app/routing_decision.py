@@ -447,8 +447,17 @@ def build_outbound(
     tags: list[str],
     decision: Decision,
     connection: LiveConnection | None,
+    media: dict | None = None,
 ) -> dict:
     """Contrato único. No incluye tokens de WhatsApp ni secretos."""
+    message_payload: dict = {
+        "id": message_id,
+        "from": wa_id,
+        "type": message_type or "text",
+        "text": text,
+    }
+    if media:
+        message_payload["media"] = media
     return {
         "event": "message_received",
         "bot_id": bot_id,
@@ -457,12 +466,7 @@ def build_outbound(
             "preset": connection.preset if connection else None,
         },
         "contact": {"wa_id": wa_id, "name": name, "tags": tags},
-        "message": {
-            "id": message_id,
-            "from": wa_id,
-            "type": message_type or "text",
-            "text": text,
-        },
+        "message": message_payload,
         "routing": {
             "handler": decision.handler,
             "reason": decision.reason,
