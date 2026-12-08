@@ -19,7 +19,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
 from app import bot_control, db, config, auth, secure_store, meta_provider, prompt_assistant, pbd_validation, skill_runtime, calendar_client, file_parser
 from app.knowledge_privacy import is_private_directory_title
 from app.prompt_workspace import render_prompt_workspace
-from app import prompt_changes, prompt_change_store, attention_routing
+from app import prompt_changes, prompt_change_store, attention_routing, routing_v2
 
 log = logging.getLogger("client-panel")
 router = APIRouter(prefix="/client", tags=["client-portal"])
@@ -908,6 +908,7 @@ def _layout(title: str, body: str, session: dict, active_tab: str = "inicio", no
         ("knowledge", "Base de Conocimiento", ICONS["knowledge"]),
         ("templates", "Plantillas", ICONS["templates"]),
         ("integrations", "Integraciones", ICONS["integrations"]),
+        ("gateway", "Modo Gateway", ICONS["integrations"]),
         ("github", "GitHub", ICONS["github"]),
     ]
     
@@ -1509,6 +1510,46 @@ async def client_app(
     )
 
     github_integration = await db.get_bot_integration_by_type(bot_id, "github_repository")
+    try:
+        gateway_cfg = await routing_v2.get_gateway_config(bot_id)
+    except Exception:
+        gateway_cfg = {
+            "enabled": False,
+            "webhook_url": "",
+            "preset": "grok_bot",
+            "allow_campaigns": True,
+            "has_reply_api_key": False,
+            "has_hmac_secret": False,
+            "connection_id": None,
+        }
+    gateway_flashed_keys = request.session.pop(f"_gateway_keys_{bot_id}", None) or {}
+    gateway_base_url = str(getattr(request, "base_url", "") or "").rstrip("/")
+    gateway_enabled = bool(gateway_cfg.get("enabled"))
+    gateway_webhook_url = str(gateway_cfg.get("webhook_url") or "")
+    gateway_preset = str(gateway_cfg.get("preset") or "grok_bot")
+    gateway_allow_campaigns = bool(gateway_cfg.get("allow_campaigns", True))
+    gateway_keys_html = ""
+    if gateway_flashed_keys.get("reply_api_key") or gateway_flashed_keys.get("hmac_secret"):
+        rk = html.escape(str(gateway_flashed_keys.get("reply_api_key") or ""))
+        hs = html.escape(str(gateway_flashed_keys.get("hmac_secret") or ""))
+        gateway_keys_html = f"""
+        <div class="card" style="border:1px solid #f59e0b; background:#fffbeb; margin-bottom:20px;">
+          <div class="card-header">
+            <h2>Credenciales generadas (copia ahora, solo se muestran una vez)</h2>
+            <p>Guárdalas en tu bot externo (Grokbot u otra plataforma):</p>
+          </div>
+          <div style="display:grid; gap:10px; font-size:13px;">
+            <div><strong>reply_api_key (Bearer / X-API-Key):</strong><br><code style="word-break:break-all;">{rk}</code></div>
+            <div><strong>hmac_secret (X-Asistto-Signature):</strong><br><code style="word-break:break-all;">{hs}</code></div>
+          </div>
+        </div>"""
+    gateway_rotate_btn_html = (
+        f'<form method="post" action="/client/bots/{bot_id}/gateway/rotate-keys?csrf_token={html.escape(csrf_token)}" style="margin-top:14px;">'
+        f'<button class="btn secondary" type="submit" {"disabled" if session["role"] == "client_viewer" else ""}>Rotar llaves (reply_api_key y hmac_secret)</button>'
+        f"</form>"
+        if gateway_cfg.get("connection_id")
+        else ""
+    )
 
     github_config = {
         "mode": "humanio_managed",
@@ -4495,6 +4536,81 @@ async def client_app(
         </div>
       </div>
     </div>
+
+    <!-- 9. TAB PANEL: MODO GATEWAY -->
+    <div id="panel-gateway" class="tab-panel">
+      {gateway_keys_html}
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <h2>Modo Gateway (Bot externo)</h2>
+            <p>Asistto administra WhatsApp/Meta, plantillas y campañas; tu bot externo (ej. Grokbot) atiende mensajes de texto y audio entrante sin usar el prompt de Asistto.</p>
+          </div>
+          <div style="margin-bottom:16px; padding:12px; border:1px solid var(--line); border-radius:6px; display:flex; align-items:center; justify-content:space-between;">
+            <span class="bold-text">Estado de Modo Gateway</span>
+            <span class="badge {"success" if gateway_enabled else "warning"}">
+              {"Activo (ROUTING_V2)" if gateway_enabled else "Inactivo"}
+            </span>
+          </div>
+
+          <form method="post" action="/client/bots/{bot_id}/gateway?csrf_token={html.escape(csrf_token)}">
+            <div class="checkbox-group">
+              <input type="checkbox" name="gateway_enabled" id="gatewayToggle" value="on" {"checked" if gateway_enabled else ""}>
+              <label for="gatewayToggle" style="margin:0; font-weight:600; cursor:pointer;">Activar Modo Gateway (silencia IA de Asistto y delega todo al webhook)</label>
+            </div>
+
+            <label>1. Webhook URL destino (donde recibe texto y audio tu bot externo)</label>
+            <input name="webhook_url" placeholder="https://grokbot.tudominio.com/webhooks/asistto" value="{html.escape(gateway_webhook_url)}">
+
+            <label>2. Plataforma / Preset</label>
+            <select name="preset">
+              <option value="grok_bot" {"selected" if gateway_preset == "grok_bot" else ""}>Grokbot (grok_bot)</option>
+              <option value="webhook_custom" {"selected" if gateway_preset == "webhook_custom" else ""}>Webhook genérico (webhook_custom)</option>
+              <option value="kiwipos" {"selected" if gateway_preset == "kiwipos" else ""}>KiwiPOS (kiwipos)</option>
+            </select>
+
+            <div class="checkbox-group" style="margin-top:14px;">
+              <input type="checkbox" name="allow_campaigns" id="gatewayCampaignsToggle" value="on" {"checked" if gateway_allow_campaigns else ""}>
+              <label for="gatewayCampaignsToggle" style="margin:0; cursor:pointer;">3. Permitir lanzar campañas y consultar plantillas con la misma llave</label>
+            </div>
+
+            <div style="margin-top:20px; display:flex; gap:10px;">
+              <button class="btn primary-btn" type="submit" {"disabled" if session["role"] == "client_viewer" else ""}>Guardar Modo Gateway</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Contrato para tu bot externo</h2>
+            <p>Usa <code>Authorization: Bearer &lt;reply_api_key&gt;</code> o <code>X-API-Key</code> en todos los endpoints:</p>
+          </div>
+          <div style="display:grid; gap:10px; font-size:13px;">
+            <div style="padding:10px; border:1px solid var(--line); border-radius:6px;">
+              <strong>Bot ID:</strong> <code>{bot_id}</code>
+            </div>
+            <div style="padding:10px; border:1px solid var(--line); border-radius:6px;">
+              <strong>Responder / tomar / devolver:</strong><br>
+              <code style="word-break:break-all;">POST {html.escape(gateway_base_url)}/api/v1/bots/{bot_id}/reply</code>
+            </div>
+            <div style="padding:10px; border:1px solid var(--line); border-radius:6px;">
+              <strong>Descargar audio entrante:</strong><br>
+              <code style="word-break:break-all;">GET {html.escape(gateway_base_url)}/api/v1/bots/{bot_id}/media/{{media_id}}</code>
+            </div>
+            <div style="padding:10px; border:1px solid var(--line); border-radius:6px;">
+              <strong>Plantillas y Campañas:</strong><br>
+              <code style="word-break:break-all;">GET {html.escape(gateway_base_url)}/api/v1/bots/{bot_id}/templates</code><br>
+              <code style="word-break:break-all;">POST {html.escape(gateway_base_url)}/api/v1/bots/{bot_id}/campaigns</code>
+            </div>
+            <div class="muted-text" style="font-size:12px;">
+              Estado de llaves: <code>reply_api_key</code> = {"configurada" if gateway_cfg.get("has_reply_api_key") else "pendiente"},
+              <code>hmac_secret</code> = {"configurada" if gateway_cfg.get("has_hmac_secret") else "pendiente"}.
+            </div>
+            {gateway_rotate_btn_html}
+          </div>
+        </div>
+      </div>
+    </div>
     """
     
     return HTMLResponse(_layout(
@@ -5708,6 +5824,59 @@ async def client_github_save(
         )
 
     return RedirectResponse(f"/client/app?bot_id={bot_id}&tab=github&saved=1", status_code=302)
+
+
+@router.post("/bots/{bot_id}/gateway")
+async def client_gateway_save(
+    request: Request,
+    bot_id: int,
+    gateway_enabled: str | None = Form(None),
+    webhook_url: str = Form(""),
+    preset: str = Form("grok_bot"),
+    allow_campaigns: str | None = Form(None),
+):
+    session = _require_client_login(request)
+    await _require_bot_editor(session, bot_id)
+    is_on = str(gateway_enabled or "").strip().lower() in {"on", "true", "1", "yes"}
+    if not is_on:
+        await routing_v2.disable_gateway_mode(bot_id)
+        return RedirectResponse(f"/client/app?bot_id={bot_id}&tab=gateway&saved=1", status_code=302)
+    try:
+        result = await routing_v2.save_gateway_config(
+            bot_id,
+            webhook_url=webhook_url,
+            preset=preset,
+            allow_campaigns=str(allow_campaigns or "").strip().lower() in {"on", "true", "1", "yes"},
+        )
+    except ValueError as exc:
+        return RedirectResponse(
+            f"/client/app?bot_id={bot_id}&tab=gateway&saved=err_{quote(str(exc))}",
+            status_code=302,
+        )
+    if result.get("keys_generated"):
+        request.session[f"_gateway_keys_{bot_id}"] = {
+            "reply_api_key": result.get("reply_api_key"),
+            "hmac_secret": result.get("hmac_secret"),
+        }
+    return RedirectResponse(f"/client/app?bot_id={bot_id}&tab=gateway&saved=1", status_code=302)
+
+
+@router.post("/bots/{bot_id}/gateway/rotate-keys")
+async def client_gateway_rotate_keys(request: Request, bot_id: int):
+    session = _require_client_login(request)
+    await _require_bot_editor(session, bot_id)
+    try:
+        result = await routing_v2.rotate_gateway_keys(bot_id)
+    except ValueError as exc:
+        return RedirectResponse(
+            f"/client/app?bot_id={bot_id}&tab=gateway&saved=err_{quote(str(exc))}",
+            status_code=302,
+        )
+    request.session[f"_gateway_keys_{bot_id}"] = {
+        "reply_api_key": result.get("reply_api_key"),
+        "hmac_secret": result.get("hmac_secret"),
+    }
+    return RedirectResponse(f"/client/app?bot_id={bot_id}&tab=gateway&saved=1", status_code=302)
 
 @router.post("/bots/{bot_id}/integrations/routing")
 async def client_routing_rules_save(

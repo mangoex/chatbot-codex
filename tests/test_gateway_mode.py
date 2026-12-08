@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi.testclient import TestClient
 
-from app import admin, bots, db, main, meta_provider, routing_decision, routing_v2, whatsapp_client
+from app import admin, bots, client as client_panel, db, main, meta_provider, routing_decision, routing_v2, whatsapp_client
 
 
 def _decision_gateway() -> routing_decision.Decision:
@@ -390,3 +390,53 @@ async def test_routing_v2_gateway_crud_helpers(monkeypatch):
     await routing_v2.disable_gateway_mode(7)
     assert any("DELETE FROM routing_rules_v2" in sql for sql, _ in executed)
     assert any("UPDATE bots SET routing_v2_enabled = FALSE" in sql for sql, _ in executed)
+
+
+async def test_client_panel_gateway_sidebar_y_rutas(monkeypatch):
+    session = {"user": "hannia", "role": "client_admin", "client_id": 1, "name": "Hannia"}
+    layout_html = client_panel._layout("Panel", "<div id='panel-gateway'></div>", session, active_tab="gateway")
+    assert "Modo Gateway" in layout_html
+    assert "switchTab('gateway')" in layout_html
+
+    req = types.SimpleNamespace(session=session)
+    monkeypatch.setattr(client_panel, "_require_bot_editor", AsyncMock(return_value={"id": 212}))
+    save_mock = AsyncMock(
+        return_value={
+            "enabled": True,
+            "reply_api_key": "rk_client_123",
+            "hmac_secret": "hs_client_456",
+            "keys_generated": True,
+        }
+    )
+    monkeypatch.setattr(routing_v2, "save_gateway_config", save_mock)
+    r_save = await client_panel.client_gateway_save(
+        req,
+        212,
+        gateway_enabled="on",
+        webhook_url="https://grokbot.example/hook",
+        preset="grok_bot",
+        allow_campaigns="on",
+    )
+    if hasattr(r_save, "status_code"):
+        assert r_save.status_code == 302
+    assert session["_gateway_keys_212"]["reply_api_key"] == "rk_client_123"
+    assert session["_gateway_keys_212"]["hmac_secret"] == "hs_client_456"
+
+    rotate_mock = AsyncMock(
+        return_value={
+            "enabled": True,
+            "reply_api_key": "rk_client_rotada",
+            "hmac_secret": "hs_client_rotado",
+            "keys_generated": True,
+        }
+    )
+    monkeypatch.setattr(routing_v2, "rotate_gateway_keys", rotate_mock)
+    r_rot = await client_panel.client_gateway_rotate_keys(req, 212)
+    if hasattr(r_rot, "status_code"):
+        assert r_rot.status_code == 302
+    assert session["_gateway_keys_212"]["reply_api_key"] == "rk_client_rotada"
+
+    disable_mock = AsyncMock()
+    monkeypatch.setattr(routing_v2, "disable_gateway_mode", disable_mock)
+    await client_panel.client_gateway_save(req, 212, gateway_enabled=None)
+    disable_mock.assert_awaited_once_with(212)
